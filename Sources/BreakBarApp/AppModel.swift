@@ -26,13 +26,45 @@ final class AppModel: ObservableObject {
     let calendarMonitor: CalendarMonitor
     let callActivityMonitor: CallActivityMonitor
 
+    struct WindowSyncKey: Equatable {
+        enum OverlayKind: Equatable {
+            case breakRequired(canDefer: Bool)
+            case travelRequired
+        }
+
+        let showsPausedReturnPrompt: Bool
+        let overlay: OverlayKind?
+        let showsBreakReturnPanel: Bool
+        let breakTimerText: String?
+        let canReturnFromBreak: Bool
+    }
+
+    struct BusyBarRenderKey: Equatable {
+        let tone: BreakBarPresentation.Tone
+        let statusLabel: String
+        let timerText: String?
+        let hasPrimaryAction: Bool
+        let revision: UInt64
+
+        init(presentation: BreakBarPresentation, revision: UInt64) {
+            tone = presentation.tone
+            statusLabel = presentation.statusLabel
+            timerText = presentation.timer?.text
+            hasPrimaryAction = presentation.primaryActionTitle != nil
+            self.revision = revision
+        }
+    }
+
     private var engine: BreakBarEngine
     private let repository: SessionRepository?
     private let breakStartActions: () -> String?
+    private let pauseMediaAction: (@MainActor () async -> String?)?
     private let overlayController = OverlayController()
     private let diagnosticsWindowController = DiagnosticsWindowController()
     private let breakReturnPanelController = BreakReturnPanelController()
     private let pausedReturnPanelController = PausedReturnPanelController()
+    private var lastWindowSyncKey: WindowSyncKey?
+    private var mediaPauseTask: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
     private var busyBarAccessory: BusyBarAccessory?
     private var busyBarConnectionTask: Task<Void, Never>?
@@ -40,6 +72,7 @@ final class AppModel: ObservableObject {
     private var busyBarCleanupTask: Task<Void, Never>?
     private var busyBarGeneration = UUID()
     private var busyBarRenderRequest = UUID()
+    private var lastBusyBarRenderKey: BusyBarRenderKey?
     private var busyBarDeviceAPIVersion: String?
     private var busyBarLastSuccessfulWriteAt: Date?
     private var busyBarLastInputAt: Date?
@@ -47,13 +80,27 @@ final class AppModel: ObservableObject {
 
     init(
         configuration: AppLaunchConfiguration = .current,
-        breakStartActions: (() -> String?)? = nil
+        breakStartActions: (() -> String?)? = nil,
+        pauseMediaAction: (@MainActor () async -> String?)? = nil
     ) {
-        self.breakStartActions = breakStartActions ?? {
-            guard configuration.allowsLiveIntegrations else { return nil }
-            let message = MediaPlaybackController.pauseRunningPlayers()
-            SystemActions.startScreensaver()
-            return message
+        if let breakStartActions {
+            self.breakStartActions = breakStartActions
+            self.pauseMediaAction = pauseMediaAction
+        } else {
+            self.breakStartActions = {
+                guard configuration.allowsLiveIntegrations else { return nil }
+                SystemActions.startScreensaver()
+                return nil
+            }
+            if let pauseMediaAction {
+                self.pauseMediaAction = pauseMediaAction
+            } else if configuration.allowsLiveIntegrations {
+                self.pauseMediaAction = {
+                    await MediaPlaybackController.pauseRunningPlayers()
+                }
+            } else {
+                self.pauseMediaAction = nil
+            }
         }
         isDemoMode = configuration.isDemoMode
         isUITestMode = configuration.isUITestMode
@@ -160,6 +207,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        mediaPauseTask?.cancel()
         ticker?.cancel()
         busyBarConnectionTask?.cancel()
         busyBarEventsTask?.cancel()
@@ -400,10 +448,24 @@ final class AppModel: ObservableObject {
     private func tick() {
         let eventDate = Date()
         let displayedText = presentation.shortLabel
-        let calendarResult = applyCurrentCalendarConstraints(at: eventDate)
-        let callResult = applyCurrentCallActivity(at: eventDate)
-        let idleResult = updateIdleState(at: eventDate)
-        let timerResult = apply(.tick, at: eventDate, publishTime: false)
+        let calendarResult = applyCurrentCalendarConstraints(
+            at: eventDate,
+            synchronizeOnUnchanged: false
+        )
+        let callResult = applyCurrentCallActivity(
+            at: eventDate,
+            synchronizeOnUnchanged: false
+        )
+        let idleResult = updateIdleState(
+            at: eventDate,
+            synchronizeOnUnchanged: false
+        )
+        let timerResult = apply(
+            .tick,
+            at: eventDate,
+            publishTime: false,
+            synchronizeOnUnchanged: false
+        )
         let nextText = BreakBarPresentation(
             state: state,
             policy: policy,
@@ -420,6 +482,7 @@ final class AppModel: ObservableObject {
         {
             now = eventDate
         }
+        synchronizeWindows(at: eventDate)
     }
 
     private func calendarConstraintsChanged(_ constraints: [BreakCalendarConstraint]) {
@@ -439,38 +502,72 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    private func updateIdleState(at date: Date) -> BreakCommandResult {
-        observeActivity(idleDuration: IdleActivityMonitor.secondsSinceLastInput, at: date)
+    private func updateIdleState(
+        at date: Date,
+        synchronizeOnUnchanged: Bool = true
+    ) -> BreakCommandResult {
+        observeActivity(
+            idleDuration: IdleActivityMonitor.secondsSinceLastInput,
+            at: date,
+            synchronizeOnUnchanged: synchronizeOnUnchanged
+        )
     }
 
     @discardableResult
-    func observeActivity(idleDuration: TimeInterval, at date: Date) -> BreakCommandResult {
-        let result = apply(.observeActivity(idleDuration: idleDuration), at: date, publishTime: false)
+    func observeActivity(
+        idleDuration: TimeInterval,
+        at date: Date,
+        synchronizeOnUnchanged: Bool = true
+    ) -> BreakCommandResult {
+        let result = apply(
+            .observeActivity(idleDuration: idleDuration),
+            at: date,
+            publishTime: false,
+            synchronizeOnUnchanged: synchronizeOnUnchanged
+        )
         if result == .changed {
-            applyCurrentCalendarConstraints(at: date)
-            applyCurrentCallActivity(at: date)
+            applyCurrentCalendarConstraints(
+                at: date,
+                synchronizeOnUnchanged: synchronizeOnUnchanged
+            )
+            applyCurrentCallActivity(
+                at: date,
+                synchronizeOnUnchanged: synchronizeOnUnchanged
+            )
         }
         return result
     }
 
     @discardableResult
-    private func applyCurrentCalendarConstraints(at date: Date) -> BreakCommandResult {
+    private func applyCurrentCalendarConstraints(
+        at date: Date,
+        synchronizeOnUnchanged: Bool = true
+    ) -> BreakCommandResult {
         apply(
             .updateCalendarConstraints(calendarMonitor.schedulingConstraints),
             at: date,
-            publishTime: false
+            publishTime: false,
+            synchronizeOnUnchanged: synchronizeOnUnchanged
         )
     }
 
     @discardableResult
-    private func applyCurrentCallActivity(at date: Date) -> BreakCommandResult {
-        applyCurrentCallActivity(rawSignal: callActivityMonitor.signal, at: date)
+    private func applyCurrentCallActivity(
+        at date: Date,
+        synchronizeOnUnchanged: Bool = true
+    ) -> BreakCommandResult {
+        applyCurrentCallActivity(
+            rawSignal: callActivityMonitor.signal,
+            at: date,
+            synchronizeOnUnchanged: synchronizeOnUnchanged
+        )
     }
 
     @discardableResult
     private func applyCurrentCallActivity(
         rawSignal: BreakCallSignal?,
-        at date: Date
+        at date: Date,
+        synchronizeOnUnchanged: Bool = true
     ) -> BreakCommandResult {
         let acceptedSignal = BreakCallCorrelation.acceptedSignal(
             rawSignal: rawSignal,
@@ -485,7 +582,8 @@ final class AppModel: ObservableObject {
         return apply(
             .updateCallActivity(acceptedSignal),
             at: date,
-            publishTime: false
+            publishTime: false,
+            synchronizeOnUnchanged: synchronizeOnUnchanged
         )
     }
 
@@ -625,6 +723,7 @@ final class AppModel: ObservableObject {
     private func configureBusyBar() {
         busyBarGeneration = UUID()
         busyBarRenderRequest = UUID()
+        lastBusyBarRenderKey = nil
         busyBarDeviceAPIVersion = nil
         busyBarLastSuccessfulWriteAt = nil
         busyBarLastInputAt = nil
@@ -694,7 +793,7 @@ final class AppModel: ObservableObject {
                 }
                 busyBarConnectionState = .connected
                 await refreshBusyBarDiagnostics(accessory, generation: generation)
-                renderBusyBar(presentation, revision: state.revision)
+                renderBusyBar(presentation, revision: state.revision, force: true)
                 return
             } catch {
                 guard !Task.isCancelled,
@@ -720,9 +819,14 @@ final class AppModel: ObservableObject {
 
     private func renderBusyBar(
         _ presentation: BreakBarPresentation,
-        revision: UInt64
+        revision: UInt64,
+        force: Bool = false
     ) {
         guard busyBarEnabled, let accessory = busyBarAccessory else { return }
+        let key = BusyBarRenderKey(presentation: presentation, revision: revision)
+        guard force || key != lastBusyBarRenderKey else { return }
+        lastBusyBarRenderKey = key
+
         let generation = busyBarGeneration
         let renderRequest = UUID()
         busyBarRenderRequest = renderRequest
@@ -745,6 +849,7 @@ final class AppModel: ObservableObject {
                 else {
                     return
                 }
+                self.lastBusyBarRenderKey = nil
                 self.busyBarConnectionState = .unavailable
             }
         }
@@ -791,7 +896,8 @@ final class AppModel: ObservableObject {
     private func apply(
         _ command: BreakCommand,
         at date: Date? = nil,
-        publishTime: Bool = true
+        publishTime: Bool = true,
+        synchronizeOnUnchanged: Bool = true
     ) -> BreakCommandResult {
         let eventDate = date ?? Date()
         let previousState = engine.state
@@ -817,6 +923,10 @@ final class AppModel: ObservableObject {
             engine = candidate
             state = candidate.state
             lastMessage = nil
+            if state.phase != .onBreak {
+                mediaPauseTask?.cancel()
+                mediaPauseTask = nil
+            }
         }
         if previousState.enforcement != .warning && state.enforcement == .warning {
             WarningNotifier.deliver(
@@ -831,13 +941,34 @@ final class AppModel: ObservableObject {
                 revision: state.revision
             )
         }
-        synchronizeWindows(at: eventDate)
+        if result == .changed || synchronizeOnUnchanged {
+            synchronizeWindows(at: eventDate)
+        }
         if result == .changed, previousState.phase == .focusing, state.phase == .onBreak {
-            if let mediaMessage = breakStartActions() {
-                lastMessage = mediaMessage
-            }
+            runBreakStartActions(forRevision: state.revision)
         }
         return result
+    }
+
+    private func runBreakStartActions(forRevision breakRevision: UInt64) {
+        if let mediaMessage = breakStartActions() {
+            lastMessage = mediaMessage
+        }
+        guard let pauseMediaAction else { return }
+        mediaPauseTask?.cancel()
+        mediaPauseTask = Task { [weak self] in
+            let mediaMessage = await pauseMediaAction()
+            guard let self,
+                  !Task.isCancelled,
+                  self.state.phase == .onBreak,
+                  self.state.revision == breakRevision
+            else {
+                return
+            }
+            if let mediaMessage {
+                self.lastMessage = mediaMessage
+            }
+        }
     }
 
     private static func databaseURL(isDemoMode: Bool) throws -> URL {
@@ -851,11 +982,51 @@ final class AppModel: ObservableObject {
             .appendingPathComponent(isDemoMode ? "breakbar-demo.sqlite" : "breakbar.sqlite")
     }
 
+    static func windowSyncKey(
+        state: BreakBarState,
+        policy: BreakPolicy,
+        at date: Date
+    ) -> WindowSyncKey {
+        let showsPausedReturnPrompt = state.remindersPaused == true
+            && state.pausedReturnPromptAt != nil
+        let overlay: WindowSyncKey.OverlayKind?
+        if state.phase == .traveling && state.enforcement == .travelRequired {
+            overlay = .travelRequired
+        } else if state.phase == .focusing && state.enforcement == .required {
+            overlay = .breakRequired(canDefer: state.canDeferBreak)
+        } else {
+            overlay = nil
+        }
+
+        let showsBreakReturnPanel = state.phase == .onBreak
+        let breakTimerText: String?
+        let canReturnFromBreak: Bool
+        if showsBreakReturnPanel {
+            breakTimerText = BreakBarPresentation(state: state, policy: policy, now: date).timer?.text
+            canReturnFromBreak = (state.minimumBreakEndsAt ?? date) <= date
+        } else {
+            breakTimerText = nil
+            canReturnFromBreak = false
+        }
+
+        return WindowSyncKey(
+            showsPausedReturnPrompt: showsPausedReturnPrompt,
+            overlay: overlay,
+            showsBreakReturnPanel: showsBreakReturnPanel,
+            breakTimerText: breakTimerText,
+            canReturnFromBreak: canReturnFromBreak
+        )
+    }
+
     private func synchronizeWindows(
         at date: Date,
         bringReturnPanelToFront: Bool = false
     ) {
-        if state.remindersPaused == true, state.pausedReturnPromptAt != nil {
+        let key = Self.windowSyncKey(state: state, policy: policy, at: date)
+        guard bringReturnPanelToFront || key != lastWindowSyncKey else { return }
+        lastWindowSyncKey = key
+
+        if key.showsPausedReturnPrompt {
             pausedReturnPanelController.show(
                 bringToFront: bringReturnPanelToFront,
                 resume: { [weak self] in self?.resumeReminders() },
@@ -865,27 +1036,28 @@ final class AppModel: ObservableObject {
             pausedReturnPanelController.hide()
         }
 
-        if state.phase == .traveling && state.enforcement == .travelRequired {
+        switch key.overlay {
+        case .travelRequired:
             overlayController.showTravel(
                 acknowledge: { [weak self] in self?.acknowledgeTravel() },
                 pauseReminders: { [weak self] in self?.pauseReminders() }
             )
-        } else if state.phase == .focusing && state.enforcement == .required {
+        case let .breakRequired(canDefer):
             overlayController.show(
                 startBreak: { [weak self] in self?.startBreak() },
-                canDeferBreak: state.canDeferBreak,
+                canDeferBreak: canDefer,
                 deferBreakTitle: isDemoMode ? "15 more seconds" : "5 more minutes",
                 deferBreak: { [weak self] in self?.deferBreak() },
                 pauseReminders: { [weak self] in self?.pauseReminders() }
             )
-        } else {
+        case nil:
             overlayController.hide()
         }
 
-        if state.phase == .onBreak {
+        if key.showsBreakReturnPanel {
             breakReturnPanelController.show(
                 presentation: BreakBarPresentation(state: state, policy: policy, now: date),
-                canReturn: (state.minimumBreakEndsAt ?? date) <= date,
+                canReturn: key.canReturnFromBreak,
                 bringToFront: bringReturnPanelToFront,
                 returnToFocus: { [weak self] in self?.returnToFocus() },
                 pauseReminders: { [weak self] in self?.pauseReminders() }

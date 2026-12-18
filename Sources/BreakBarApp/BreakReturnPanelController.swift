@@ -96,7 +96,11 @@ private final class BreakReturnPanelState: ObservableObject {
     }
 
     func update(presentation: BreakBarPresentation, canReturn: Bool) {
-        guard self.presentation != presentation || self.canReturn != canReturn else { return }
+        guard self.presentation.timer?.text != presentation.timer?.text
+            || self.canReturn != canReturn
+        else {
+            return
+        }
         self.presentation = presentation
         self.canReturn = canReturn
     }
