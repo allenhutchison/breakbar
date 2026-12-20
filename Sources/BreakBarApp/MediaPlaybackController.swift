@@ -37,6 +37,7 @@ enum MediaPlaybackController {
     static func pausePlayers(
         _ players: [Player],
         timeout: TimeInterval = defaultTimeout,
+        workerQueue: DispatchQueue = DispatchQueue.global(qos: .userInitiated),
         execute: @escaping @Sendable (Player) -> String? = pause
     ) async -> String? {
         guard !players.isEmpty else { return nil }
@@ -50,6 +51,7 @@ enum MediaPlaybackController {
                     let failure = await pausePlayer(
                         player,
                         timeout: timeout,
+                        workerQueue: workerQueue,
                         execute: execute
                     )
                     return (index, failure)
@@ -76,6 +78,7 @@ enum MediaPlaybackController {
     private static func pausePlayer(
         _ player: Player,
         timeout: TimeInterval,
+        workerQueue: DispatchQueue,
         execute: @escaping @Sendable (Player) -> String?
     ) async -> String? {
         let lock = OSAllocatedUnfairLock(initialState: ContinuationState())
@@ -107,11 +110,13 @@ enum MediaPlaybackController {
                     return
                 }
 
-                let queue = DispatchQueue.global(qos: .userInitiated)
-                queue.async {
+                workerQueue.async {
+                    guard !lock.withLock({ $0.finished }) else { return }
                     finish(execute(player))
                 }
-                queue.asyncAfter(deadline: .now() + max(0, timeout)) {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + max(0, timeout)
+                ) {
                     finish("\(player.name) did not respond in time")
                 }
             }

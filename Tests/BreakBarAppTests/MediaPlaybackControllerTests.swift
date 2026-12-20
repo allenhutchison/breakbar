@@ -93,4 +93,82 @@ final class MediaPlaybackControllerTests: XCTestCase {
         let result = await task.value
         XCTAssertNil(result)
     }
+
+    @MainActor
+    func testPausePlayersSkipsQueuedWorkAfterTimeout() async {
+        let players = [
+            MediaPlaybackController.Player(name: "Spotify", bundleIdentifier: "com.spotify.client"),
+        ]
+        let serialQueue = DispatchQueue(label: "app.breakbar.tests.media-timeout-skip")
+        let unblockQueue = DispatchSemaphore(value: 0)
+        let executedCount = OSAllocatedUnfairLock(initialState: 0)
+
+        serialQueue.async {
+            _ = unblockQueue.wait(timeout: .now() + 5)
+        }
+
+        let message = await MediaPlaybackController.pausePlayers(
+            players,
+            timeout: 0.02,
+            workerQueue: serialQueue
+        ) { _ in
+            executedCount.withLock { $0 += 1 }
+            return nil
+        }
+
+        unblockQueue.signal()
+        await withCheckedContinuation { continuation in
+            serialQueue.async {
+                continuation.resume()
+            }
+        }
+
+        XCTAssertEqual(message, "Break started, but Spotify did not respond in time.")
+        XCTAssertEqual(executedCount.withLock { $0 }, 0)
+    }
+
+    @MainActor
+    func testPausePlayersSkipsQueuedWorkAfterCancellation() async {
+        let players = [
+            MediaPlaybackController.Player(name: "Apple Music", bundleIdentifier: "com.apple.Music"),
+        ]
+        let serialQueue = DispatchQueue(label: "app.breakbar.tests.media-cancel-skip")
+        let (queueBusyStream, queueBusyContinuation) = AsyncStream<Void>.makeStream()
+        let unblockQueue = DispatchSemaphore(value: 0)
+        let executedCount = OSAllocatedUnfairLock(initialState: 0)
+
+        serialQueue.async {
+            queueBusyContinuation.yield()
+            queueBusyContinuation.finish()
+            _ = unblockQueue.wait(timeout: .now() + 5)
+        }
+        for await _ in queueBusyStream {
+            break
+        }
+
+        let task = Task {
+            await MediaPlaybackController.pausePlayers(
+                players,
+                timeout: 10,
+                workerQueue: serialQueue
+            ) { _ in
+                executedCount.withLock { $0 += 1 }
+                return nil
+            }
+        }
+
+        await Task.yield()
+        task.cancel()
+        let result = await task.value
+
+        unblockQueue.signal()
+        await withCheckedContinuation { continuation in
+            serialQueue.async {
+                continuation.resume()
+            }
+        }
+
+        XCTAssertNil(result)
+        XCTAssertEqual(executedCount.withLock { $0 }, 0)
+    }
 }
