@@ -11,11 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private let launchConfiguration: AppLaunchConfiguration
     private let updaterController: SPUStandardUpdaterController?
 
-    private let compactStatusItemWidth: CGFloat = 62
-    private let longTimerStatusItemWidth: CGFloat = 70
-    private let expandedStatusItemWidth: CGFloat = 86
-    private let travelWarningStatusItemWidth: CGFloat = 104
     private var statusItem: NSStatusItem?
+    private var lastStatusItemRenderKey: StatusItemRenderKey?
     private let popover = NSPopover()
     private let settingsWindowController = SettingsWindowController()
     private let onboardingWindowController = OnboardingWindowController()
@@ -140,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func configureStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: compactStatusItemWidth)
+        let item = NSStatusBar.system.statusItem(withLength: StatusItemRenderKey.compactWidth)
         guard let button = item.button else { return }
 
         button.target = self
@@ -243,40 +240,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func updateStatusItem(presentation: BreakBarPresentation? = nil) {
         guard let statusItem, let button = statusItem.button else { return }
         let presentation = presentation ?? model.presentation
-        let itemWidth: CGFloat
-        if presentation.statusLabel == "Leave " {
-            itemWidth = travelWarningStatusItemWidth
-        } else if presentation.timer == nil && presentation.statusLabel == "BreakBar" {
-            itemWidth = expandedStatusItemWidth
-        } else if presentation.shortLabel.count > 5 {
-            itemWidth = longTimerStatusItemWidth
-        } else {
-            itemWidth = compactStatusItemWidth
-        }
-        if statusItem.length != itemWidth {
-            statusItem.length = itemWidth
+        let renderKey = StatusItemRenderKey.make(for: presentation)
+        guard renderKey != lastStatusItemRenderKey else { return }
+        lastStatusItemRenderKey = renderKey
+
+        if statusItem.length != renderKey.width {
+            statusItem.length = renderKey.width
         }
         button.image = statusImage(
-            symbolName: menuBarSymbol(for: presentation.tone),
-            text: presentation.shortLabel,
-            width: itemWidth
+            symbolName: renderKey.symbolName,
+            text: renderKey.text,
+            width: renderKey.width
         )
-        button.toolTip = "BreakBar — \(presentation.shortLabel)"
-        button.setAccessibilityLabel("BreakBar, \(presentation.shortLabel)")
-    }
-
-    private func menuBarSymbol(for tone: BreakBarPresentation.Tone) -> String {
-        switch tone {
-        case .neutral: "figure.stand"
-        case .focus: "timer"
-        case .meeting: "video.fill"
-        case .warning: "exclamationmark.circle.fill"
-        case .required: "figure.walk.motion"
-        case .breakTime: "cup.and.heat.waves.fill"
-        case .lunch: "fork.knife"
-        case .away: "figure.walk"
-        case .travel: "car.fill"
-        }
+        button.toolTip = "BreakBar — \(renderKey.text)"
+        button.setAccessibilityLabel("BreakBar, \(renderKey.text)")
     }
 
     private func statusImage(symbolName: String, text: String, width: CGFloat) -> NSImage {
@@ -301,5 +278,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .list]
+    }
+}
+
+struct StatusItemRenderKey: Equatable, Sendable {
+    static let compactWidth: CGFloat = 62
+    static let longTimerWidth: CGFloat = 70
+    static let expandedWidth: CGFloat = 86
+    static let travelWarningWidth: CGFloat = 104
+
+    let symbolName: String
+    let text: String
+    let width: CGFloat
+
+    static func make(for presentation: BreakBarPresentation) -> StatusItemRenderKey {
+        let width: CGFloat
+        if presentation.statusLabel == "Leave " {
+            width = travelWarningWidth
+        } else if presentation.timer == nil && presentation.statusLabel == "BreakBar" {
+            width = expandedWidth
+        } else if presentation.shortLabel.count > 5 {
+            width = longTimerWidth
+        } else {
+            width = compactWidth
+        }
+        return StatusItemRenderKey(
+            symbolName: symbolName(for: presentation.tone),
+            text: presentation.shortLabel,
+            width: width
+        )
+    }
+
+    static func symbolName(for tone: BreakBarPresentation.Tone) -> String {
+        switch tone {
+        case .neutral: "figure.stand"
+        case .focus: "timer"
+        case .meeting: "video.fill"
+        case .warning: "exclamationmark.circle.fill"
+        case .required: "figure.walk.motion"
+        case .breakTime: "cup.and.heat.waves.fill"
+        case .lunch: "fork.knife"
+        case .away: "figure.walk"
+        case .travel: "car.fill"
+        }
     }
 }
